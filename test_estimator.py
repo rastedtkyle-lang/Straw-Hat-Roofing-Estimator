@@ -142,14 +142,66 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(result['material_sales_tax'], 0)
         self.assertEqual(result['material_total'], 0)
 
-    def test_labor_and_unrelated_features_preserved(self):
-        source = subprocess.check_output(['git', 'show', '81a40f7:app.py'], cwd=APP.parent).decode('utf-8')
+    def test_materials_and_unrelated_features_preserved(self):
+        source = subprocess.check_output(['git', 'show', '3bd46e2:app.py'], cwd=APP.parent).decode('utf-8')
         previous, _ = run_app(source=source)
         current, _ = run_app()
-        for key in ['lines', 'labor_total', 'd', 'scope', 'shingle_bundles', 'starter_bundles',
+        for key in ['material_subtotal', 'material_sales_tax', 'material_total', 'delivery_cost',
+                    'valley_cost', 'ice_water_rolls', 'd', 'scope', 'shingle_bundles', 'starter_bundles',
                     'ridge_cap_bundles', 'underlayment_rolls', 'drip_edge_cost', 'step_flashing_cost',
                     'ridge_nail_cost', 'henry_tubes', 'shingle_nail_boxes']:
             self.assertEqual(current[key], previous[key], key)
+
+    def test_default_labor_and_export(self):
+        result, st = run_app()
+        self.assertEqual(result['lines'], [('Roofing labor', '20.00 squares', 6500),
+                                           ('Drip edge labor', '160 LF', 320)])
+        self.assertEqual(result['labor_total'], 6820)
+        self.assertEqual(result['grand_total'], 11008.07)
+        self.assertIn('Labor: $6,820.00', result['proposal_html'])
+        self.assertIn('Grand Total: $11,008.07', result['proposal_html'])
+        self.assertIn('<td>Roofing labor</td>', result['proposal_html'])
+        self.assertIn('<td>Drip edge labor</td>', result['proposal_html'])
+        for label in ['Ridge cap', 'Hip cap', 'Valley', 'Flashing', 'Step flashing']:
+            self.assertNotIn(f'<td>{label}</td>', result['proposal_html'])
+        st.expander.assert_any_call('Labor Pricing', expanded=False)
+        self.assertNotIn('temporary prototype', str(st.caption.call_args_list))
+        rows = st.dataframe.call_args.args[0]
+        self.assertEqual([row['Item'] for row in rows], ['Roofing labor', 'Drip edge labor'])
+
+    def test_editable_labor_rates_actual_squares_and_other(self):
+        result, _ = run_app({'Roofing labor / square': 400.0, 'Drip edge labor / LF': 3.0,
+                             'Other / job': 125.0, 'Squares': 20.5, 'Drip Edge LF': 160.5,
+                             'Shingle waste %': 25.0})
+        expected = 20.5*400 + 160.5*3 + 125
+        self.assertEqual(result['labor_total'], expected)
+        self.assertEqual(result['lines'][-1], ('Other', '1 job', 125.0))
+        self.assertEqual(result['grand_total'], expected + result['material_total'])
+        self.assertIn(f'Labor: ${expected:,.2f}', result['proposal_html'])
+        self.assertEqual(result['order_squares'], 20.5*1.25)
+
+    def test_waste_and_included_work_do_not_add_labor(self):
+        baseline, _ = run_app()
+        result, _ = run_app({'Shingle waste %': 25.0, 'Ridge LF': 200, 'Hip LF': 200,
+                             'Valley LF': 200, 'Flashing LF': 200, 'Step Flashing LF': 200})
+        self.assertEqual(result['labor_total'], baseline['labor_total'])
+        self.assertEqual(result['lines'], baseline['lines'])
+        self.assertGreater(result['shingle_bundles'], baseline['shingle_bundles'])
+
+    def test_zero_labor_rates(self):
+        result, _ = run_app({'Roofing labor / square': 0.0, 'Drip edge labor / LF': 0.0})
+        self.assertEqual(result['lines'], [])
+        self.assertEqual(result['labor_total'], 0)
+        self.assertEqual(result['grand_total'], result['material_total'])
+
+    def test_only_three_labor_inputs(self):
+        source = APP.read_text(encoding='utf-8')
+        section = source[source.index('with st.expander("Labor Pricing"'):source.index('MATERIAL_PRICES =')]
+        self.assertEqual(section.count('number_input('), 3)
+        for label in ['Roofing labor / square', 'Drip edge labor / LF', 'Other / job']:
+            self.assertIn(label, section)
+        for label in ['Ridge cap / LF', 'Hip cap / LF', 'Valley / LF', 'Flashing / LF', 'Step flashing / LF']:
+            self.assertNotIn(label, section)
 
 
 if __name__ == '__main__':
