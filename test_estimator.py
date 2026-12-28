@@ -23,15 +23,21 @@ class State(dict):
     __setattr__ = dict.__setitem__
 
 
-def run_app(inputs=None, source=None):
+class StopApp(Exception):
+    pass
+
+
+def run_app(inputs=None, source=None, report_text=REPORT, state=None):
     inputs = inputs or {}
     st = MagicMock()
-    st.session_state = State()
+    st.session_state = state if state is not None else State()
+    st.checkbox.side_effect = lambda label, **kw: inputs.get(label, kw["value"])
+    st.stop.side_effect = StopApp
     st.number_input.side_effect = lambda label, **kw: inputs.get(label, kw['value'])
     st.selectbox.side_effect = lambda label, options, **kw: inputs.get(label, list(options)[0])
-    st.text_input.side_effect = lambda label, **kw: kw.get('value', '')
+    st.text_input.side_effect = lambda label, **kw: inputs.get(label, kw.get('value', ''))
     st.text_area.side_effect = lambda label, value, **kw: value
-    st.file_uploader.return_value = io.BytesIO(b'job-one')
+    st.file_uploader.return_value = io.BytesIO(report_text.encode('utf-8'))
     def columns(count):
         result = [MagicMock() for _ in range(count)]
         for column in result:
@@ -39,7 +45,7 @@ def run_app(inputs=None, source=None):
         return result
     st.columns.side_effect = columns
     pdf = ModuleType('pypdf')
-    pdf.PdfReader = lambda _: SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: REPORT)])
+    pdf.PdfReader = lambda _: SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: report_text)])
     with patch.dict(sys.modules, {'streamlit': st, 'pypdf': pdf}):
         if source is None:
             result = runpy.run_path(str(APP))

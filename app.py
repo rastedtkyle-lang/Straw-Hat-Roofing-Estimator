@@ -1,4 +1,6 @@
 import re
+import hashlib
+from eagleview import parse_eagleview, aggregate_structures
 from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 import streamlit as st
@@ -72,36 +74,8 @@ uploaded = st.file_uploader("📄 Upload EagleView Premium Report", type=["pdf"]
 
 def pdf_text(uploaded_file):
     reader = PdfReader(uploaded_file)
-    return "\n".join((page.extract_text() or "") for page in reader.pages)
+    return "\f".join((page.extract_text() or "") for page in reader.pages)
 
-
-def num(pattern, text, default=0.0):
-    m = re.search(pattern, text, re.I)
-    return float(m.group(1).replace(",", "")) if m else default
-
-
-def extract_eagleview(text):
-    m_area = re.search(r"Total Area \(All Pitches\)\s*=\s*([\d,]+)\s*sq ft", text, re.I)
-    m_pitch = re.search(r"Predominant Pitch\s*=\s*([0-9]+/[0-9]+)", text, re.I)
-    m_addr = re.search(r"Premium Report\s+\d{1,2}/\d{1,2}/\d{4}\s+(.+?)\s+Report:", text, re.I | re.S)
-    m_report = re.search(r"Report:\s*([A-Za-z0-9-]+)", text, re.I)
-    area = float(m_area.group(1).replace(",", "")) if m_area else 0.0
-    return {
-        "address": " ".join(m_addr.group(1).split()) if m_addr else "",
-        "report": m_report.group(1) if m_report else "",
-        "sqft": area,
-        "squares": area / 100.0,
-        "ridge": num(r"Ridges\s*=\s*([\d,]+)\s*ft", text),
-        "hip": num(r"Hips\s*=\s*([\d,]+)\s*ft", text),
-        "valley": num(r"Valleys\s*=\s*([\d,]+)\s*ft", text),
-        "rake": num(r"Rakes[†]?\s*=\s*([\d,]+)\s*ft", text),
-        "eave": num(r"Eaves/Starter[‡]?\s*=\s*([\d,]+)\s*ft", text),
-        "drip": num(r"Drip Edge \(Eaves \+ Rakes\)\s*=\s*([\d,]+)\s*ft", text),
-        "flashing": num(r"Flashing\s*=\s*([\d,]+)\s*ft", text),
-        "step": num(r"Step flashing\s*=\s*([\d,]+)\s*ft", text),
-        "pitch": m_pitch.group(1) if m_pitch else "",
-        "penetrations": num(r"Total Penetrations\s*=\s*([\d,]+)", text),
-    }
 
 if not uploaded:
     st.info("Upload an EagleView PDF above to start an estimate.")
@@ -111,12 +85,70 @@ if not uploaded:
 
 try:
     text = pdf_text(uploaded)
-    d = extract_eagleview(text)
+    report = parse_eagleview(text)
 except Exception as e:
     st.error(f"I couldn't read this PDF: {e}")
     st.stop()
 
 st.subheader("1. EagleView")
+report_key = hashlib.sha256(uploaded.getvalue()).hexdigest()
+selected_ids = [identifier for identifier in sorted(report["structures"])
+                if st.checkbox(f"Structure #{identifier}", value=True,
+                               key=f"structure_{report_key}_{identifier}")]
+for warning in report["warnings"]:
+    st.warning(warning)
+for note in report["rounding_notes"]:
+    st.info(note)
+if not selected_ids:
+    st.info("Select at least one structure to calculate an estimate.")
+    st.stop()
+
+st.subheader("2. Review measurements")
+st.caption("Only selected structures are included. Squares = roof area in square feet ÷ 100. Blank measurements must be entered before calculating.")
+fields = [
+    ("squares", "Squares"), ("ridge", "Ridge LF"), ("hip", "Hip LF"),
+    ("valley", "Valley LF"), ("eave", "Eave/Starter LF"), ("rake", "Rake LF"),
+    ("drip", "Drip Edge LF"), ("flashing", "Flashing LF"), ("step", "Step Flashing LF")
+]
+selected_structures = {}
+measurement_edits = st.session_state.setdefault(f"measurement_edits_{report_key}", {})
+missing = []
+for identifier in selected_ids:
+    data = measurement_edits.get(identifier, report["structures"][identifier]).copy()
+    prefix = f"Structure #{identifier} — " if len(report["structures"]) > 1 else ""
+    st.write(f"**Structure #{identifier}**")
+    data["squares"] = data["sqft"] / 100 if data["sqft"] is not None else None
+    for key, label in fields:
+        data[key] = st.number_input(prefix + label, min_value=0.0,
+                                    value=float(data[key]) if data[key] is not None else None,
+                                    step=1.0, key=f"m_{report_key}_{identifier}_{key}")
+        if data[key] is None:
+            missing.append(prefix + label)
+    data["sqft"] = data.pop("squares")
+    if data["sqft"] is not None:
+        data["sqft"] *= 100
+    if data["sqft"] is not None:
+        st.caption(f"Structure #{identifier} roof area: {data['sqft']:,.2f} sq ft")
+    data["pitch"] = st.text_input(prefix + "Pitch", value=data["pitch"] or "",
+                                  key=f"m_{report_key}_{identifier}_pitch")
+    data["penetrations"] = st.number_input(prefix + "Penetrations", min_value=0.0,
+                                           value=data["penetrations"], step=1.0,
+                                           key=f"m_{report_key}_{identifier}_penetrations")
+    if not re.fullmatch(r"\d+/[1-9]\d*", data["pitch"].strip()):
+        missing.append(prefix + "Pitch (enter a ratio such as 6/12)")
+    if data["penetrations"] is None or not float(data["penetrations"]).is_integer():
+        missing.append(prefix + "Penetrations (enter a whole number)")
+    measurement_edits[identifier] = data.copy()
+    selected_structures[identifier] = data
+if missing:
+    st.error("Enter valid measurements for: " + ", ".join(missing))
+    st.stop()
+if report["warnings"] and not st.checkbox(
+        "I have reviewed the flagged measurements for the selected structures", value=False,
+        key=f"review_{report_key}_{'_'.join(map(str, selected_ids))}"):
+    st.info("Review the flagged measurements and confirm before calculating the estimate.")
+    st.stop()
+d = aggregate_structures(report, selected_structures)
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Roof area", f'{d["sqft"]:,.0f} sq ft')
 c2.metric("Squares", f'{d["squares"]:.2f}')
@@ -124,15 +156,7 @@ c3.metric("Pitch", d["pitch"] or "—")
 c4.metric("Penetrations", f'{d["penetrations"]:.0f}')
 st.write(f'**Property:** {d["address"] or "Not detected"}')
 st.write(f'**Report:** {d["report"] or "Not detected"}')
-
-st.subheader("2. Review measurements")
-fields = [
-    ("squares", "Squares"), ("ridge", "Ridge LF"), ("hip", "Hip LF"),
-    ("valley", "Valley LF"), ("eave", "Eave/Starter LF"), ("rake", "Rake LF"),
-    ("drip", "Drip Edge LF"), ("flashing", "Flashing LF"), ("step", "Step Flashing LF")
-]
-for key, label in fields:
-    d[key] = st.number_input(label, min_value=0.0, value=float(d[key]), step=1.0, key=f"m_{key}")
+st.write("**Selected structures:** " + ", ".join(f"Structure #{identifier}" for identifier in selected_ids))
 import math
 
 waste = st.number_input("Shingle waste %", value=6.0)
@@ -277,7 +301,8 @@ th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left}} td:last-child
 <b>Property:</b> {escape(d["address"] or 'Address')}<br>
 <b>Roofing system:</b> {escape(shingle)}<br>
 <b>Predominant pitch:</b> {escape(d["pitch"] or '—')}<br>
-<b>EagleView report:</b> {escape(d["report"] or '—')}</p>
+<b>EagleView report:</b> {escape(d["report"] or '—')}<br>
+<b>Selected structures:</b> {", ".join(f"Structure #{identifier}" for identifier in selected_ids)}</p>
 <table style="display:none"><tr><th>Item</th><th>Quantity</th><th>Amount</th></tr>
 {''.join(f'<tr><td>{escape(a)}</td><td>{escape(b)}</td><td>${c:,.2f}</td></tr>' for a,b,c in lines)}
 </table>
