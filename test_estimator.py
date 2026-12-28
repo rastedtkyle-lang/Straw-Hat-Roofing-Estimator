@@ -1,5 +1,6 @@
 """Run with python -m unittest test_estimator (no live credentials needed)."""
 import io
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import runpy
 import subprocess
@@ -58,17 +59,17 @@ def run_app(inputs=None, source=None, report_text=REPORT, state=None):
 class EstimatorTests(unittest.TestCase):
     def test_default_subtotal_tax_and_export(self):
         result, st = run_app()
-        subtotal = (64*39.50 + 79.50 + 2*87.50 + 2*77.50 + 4*77.50
+        subtotal = (64*39.50 + 79.50 + 2*87.50 + 2*77.50 + 5*77.50
                     + 17*12 + 48*.58 + 2*35 + 4*2.50 + 2*12 + 149 + 150)
         self.assertAlmostEqual(result['material_subtotal'], subtotal)
-        self.assertEqual(result['material_sales_tax'], 305.73)
-        self.assertEqual(result['material_total'], 4188.07)
-        self.assertEqual(result['material_cost_total'], 4188.07)
-        self.assertEqual(result['grand_total'], result['labor_total'] + 4188.07)
-        st.write.assert_any_call('Material Subtotal: $3,882.34')
-        st.write.assert_any_call('Material Sales Tax (7.875%): $305.73')
-        for text in ['Material Subtotal: $3,882.34', 'Material Sales Tax (7.875%): $305.73',
-                     'Total Material Cost (including tax): $4,188.07']:
+        self.assertEqual(result['material_sales_tax'], 311.84)
+        self.assertEqual(result['material_total'], 4271.68)
+        self.assertEqual(result['material_cost_total'], 4271.68)
+        self.assertEqual(result['grand_total'], result['labor_total'] + 4271.68)
+        st.write.assert_any_call('Material Subtotal: $3,959.84')
+        st.write.assert_any_call('Material Sales Tax (7.875%): $311.84')
+        for text in ['Material Subtotal: $3,959.84', 'Material Sales Tax (7.875%): $311.84',
+                     'Total Material Cost (including tax): $4,271.68']:
             self.assertIn(text, result['proposal_html'])
 
     def test_hidden_valley_boundaries(self):
@@ -95,7 +96,7 @@ class EstimatorTests(unittest.TestCase):
             ('Shingles / bundle', 39.50, 64, 'shingle_cost'),
             ('Hip & Ridge / bundle', 87.50, 2, 'ridge_cap_cost'),
             ('Starter / 100-LF bundle', 79.50, 1, 'starter_cost'),
-            ('Eave Guard / Ice & Water / 65-LF roll', 77.50, 4, 'ice_water_cost'),
+            ('Eave Guard / Ice & Water / 65-LF roll', 77.50, 5, 'ice_water_cost'),
             ('Synthetic underlayment / 10-square roll', 77.50, 2, 'underlayment_cost'),
             ('Hidden Valley flashing / 50 LF roll', 74.50, 2, 'valley_cost'),
             ('1-1/4" shingle nails / box', 35, 2, 'shingle_nail_cost'),
@@ -120,14 +121,14 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(baseline['staples_cost'], 36)
 
     def test_coverage_and_existing_quantity_rules(self):
-        for feet, rolls in [(0, 0), (65, 1), (65.01, 2), (130, 2), (130.01, 3)]:
+        for feet, rolls in [(0, 0), (32.5, 1), (32.51, 2), (65, 2), (65.01, 3)]:
             result, _ = run_app({'Eave/Starter LF': feet, 'Valley LF': 0})
             self.assertEqual(result['ice_water_rolls'], rolls)
         result, _ = run_app({'Eave/Starter LF': 0, 'Valley LF': 32.5})
         self.assertEqual(result['ice_water_rolls'], 1)
         for squares, nails, henry, synthetic in [(0, 0, 0, 0), (10, 1, 1, 1),
                                                 (15, 1, 2, 2), (15.01, 2, 2, 2), (30, 2, 3, 3)]:
-            result, _ = run_app({'Squares': squares})
+            result, _ = run_app({'Squares': squares, 'Eave/Starter LF': 0})
             self.assertEqual(result['shingle_nail_boxes'], nails)
             self.assertEqual(result['henry_tubes'], henry)
             self.assertEqual(result['underlayment_rolls'], synthetic)
@@ -149,12 +150,12 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(result['material_total'], 0)
 
     def test_materials_and_unrelated_features_preserved(self):
-        source = subprocess.check_output(['git', 'show', '3bd46e2:app.py'], cwd=APP.parent).decode('utf-8')
+        source = subprocess.check_output(['git', 'show', 'e8c5eab:app.py'], cwd=APP.parent).decode('utf-8')
         previous, _ = run_app(source=source)
         current, _ = run_app()
-        for key in ['material_subtotal', 'material_sales_tax', 'material_total', 'delivery_cost',
-                    'valley_cost', 'ice_water_rolls', 'd', 'scope', 'shingle_bundles', 'starter_bundles',
-                    'ridge_cap_bundles', 'underlayment_rolls', 'drip_edge_cost', 'step_flashing_cost',
+        for key in ['labor_total', 'lines', 'delivery_cost',
+                    'valley_cost', 'd', 'scope', 'shingle_bundles', 'starter_bundles',
+                    'ridge_cap_bundles', 'drip_edge_cost', 'step_flashing_cost',
                     'ridge_nail_cost', 'henry_tubes', 'shingle_nail_boxes']:
             self.assertEqual(current[key], previous[key], key)
 
@@ -163,9 +164,9 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(result['lines'], [('Roofing labor', '20.00 squares', 6500),
                                            ('Drip edge labor', '160 LF', 320)])
         self.assertEqual(result['labor_total'], 6820)
-        self.assertEqual(result['grand_total'], 11008.07)
+        self.assertEqual(result['grand_total'], 11091.68)
         self.assertIn('Labor: $6,820.00', result['proposal_html'])
-        self.assertIn('Grand Total: $11,008.07', result['proposal_html'])
+        self.assertIn('Grand Total: $11,091.68', result['proposal_html'])
         self.assertIn('<td>Roofing labor</td>', result['proposal_html'])
         self.assertIn('<td>Drip edge labor</td>', result['proposal_html'])
         for label in ['Ridge cap', 'Hip cap', 'Valley', 'Flashing', 'Step flashing']:
@@ -208,6 +209,66 @@ class EstimatorTests(unittest.TestCase):
             self.assertIn(label, section)
         for label in ['Ridge cap / LF', 'Hip cap / LF', 'Valley / LF', 'Flashing / LF', 'Step flashing / LF']:
             self.assertNotIn(label, section)
+
+    def test_eagleview_ice_water_and_felt_costs_and_totals(self):
+        report_text = (APP.parent / 'tests/fixtures/eagleview_two_structures.txt').read_text(encoding='utf-8')
+        old_source = subprocess.check_output(['git', 'show', 'e8c5eab:app.py'], cwd=APP.parent).decode('utf-8')
+        for selected, ice, felt in [([1], 7, 3), ([2], 2, 1), ([1, 2], 9, 4)]:
+            with self.subTest(selected=selected):
+                inputs = {f'Structure #{i}': i in selected for i in [1, 2]}
+                result, st = run_app(inputs, report_text=report_text)
+                previous, _ = run_app(inputs, source=old_source, report_text=report_text)
+                self.assertEqual(result['ice_water_rolls'], ice)
+                self.assertEqual(result['underlayment_rolls'], felt)
+                self.assertEqual(result['ice_water_cost'], ice * 77.50)
+                self.assertEqual(result['underlayment_cost'], felt * 77.50)
+                expected_subtotal = round(previous['material_subtotal'] - previous['ice_water_cost']
+                                          - previous['underlayment_cost'] + (ice + felt)*77.50, 2)
+                expected_tax = float((Decimal(str(expected_subtotal))*Decimal('0.07875')).quantize(Decimal('.01'), rounding=ROUND_HALF_UP))
+                expected_total = round(expected_subtotal + expected_tax, 2)
+                self.assertEqual(result['material_subtotal'], expected_subtotal)
+                self.assertEqual(result['material_sales_tax'], expected_tax)
+                self.assertEqual(result['material_total'], expected_total)
+                self.assertEqual(result['material_cost_total'], expected_total)
+                self.assertEqual(result['grand_total'], previous['labor_total'] + expected_total)
+                st.write.assert_any_call(f'Ice & Water: {ice} rolls — ${ice*77.50:,.2f}')
+                st.write.assert_any_call(f'Underlayment: {felt} rolls — ${felt*77.50:,.2f}')
+                self.assertIn(f'Total Material Cost (including tax): ${expected_total:,.2f}', result['proposal_html'])
+                self.assertIn(f"Grand Total: ${result['grand_total']:,.2f}", result['proposal_html'])
+
+    def test_felt_area_clamp_boundaries_and_no_valley_or_waste_deduction(self):
+        for squares, eave, expected_area, rolls in [(0, 10, 0, 0), (6, 100, 0, 0),
+                                                   (5, 100, 0, 0), (16, 100, 1000, 1),
+                                                   (16.01, 100, 1001, 2)]:
+            with self.subTest(squares=squares):
+                for valley, waste in [(0, 0), (200, 50)]:
+                    result, _ = run_app({'Squares': squares, 'Eave/Starter LF': eave,
+                                         'Valley LF': valley, 'Shingle waste %': waste})
+                    self.assertAlmostEqual(result['felt_area'], expected_area)
+                    self.assertEqual(result['underlayment_rolls'], rolls)
+
+    def test_material_requirements_combined_before_roll_rounding(self):
+        report_text = (APP.parent / 'tests/fixtures/eagleview_two_structures.txt').read_text(encoding='utf-8')
+        inputs = {}
+        for i in [1, 2]:
+            inputs.update({f'Structure #{i} — Squares': 1.0,
+                           f'Structure #{i} — Eave/Starter LF': 1.0,
+                           f'Structure #{i} — Valley LF': 0.0})
+        result, _ = run_app(inputs, report_text=report_text)
+        self.assertEqual(result['felt_area'], 188)
+        self.assertEqual(result['underlayment_rolls'], 1)
+        self.assertEqual(result['ice_water_rolls'], 1)
+        for i in [1, 2]:
+            alone, _ = run_app(dict(inputs, **{f'Structure #{3-i}': False}), report_text=report_text)
+            self.assertEqual(alone['underlayment_rolls'], 1)
+            self.assertEqual(alone['ice_water_rolls'], 1)
+
+    def test_ice_water_two_eave_rows_and_two_valley_layers(self):
+        for eave, valley, rolls in [(0, 0, 0), (32.5, 0, 1), (0, 32.5, 1),
+                                    (16.25, 16.25, 1), (16.25, 16.26, 2), (65, 65, 4)]:
+            with self.subTest(eave=eave, valley=valley):
+                result, _ = run_app({'Eave/Starter LF': eave, 'Valley LF': valley})
+                self.assertEqual(result['ice_water_rolls'], rolls)
 
 
 if __name__ == '__main__':

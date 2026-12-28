@@ -168,12 +168,13 @@ starter_cost = starter_bundles * p["starter_material"]
 
 ridge_cap_bundles = math.ceil((d["ridge"] + d["hip"]) / 30)
 ridge_cap_cost = ridge_cap_bundles * p["ridge_material"]
-underlayment_rolls = math.ceil(d["squares"] / 10)
+felt_area = max(0, d["squares"] * 100 - d["eave"] * 6)
+underlayment_rolls = math.ceil(felt_area / 1000)
 underlayment_cost = underlayment_rolls * p["underlayment_material"]
 
 
 
-ice_water_rolls = math.ceil((d["eave"] + (d["valley"] * 2)) / 65)
+ice_water_rolls = math.ceil((d["eave"] * 2 + d["valley"] * 2) / 65)
 ice_water_cost = ice_water_rolls * p["ice_water_material"]
 drip_edge_pieces = math.ceil(d["drip"] / (119 / 12))
 drip_edge_cost = drip_edge_pieces * 12.00
