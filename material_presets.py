@@ -2,7 +2,36 @@
 import base64
 import json
 import math
+import logging
+import re
+from importlib.metadata import version, PackageNotFoundError
 from urllib.parse import urlparse
+
+LOGGER = logging.getLogger(__name__)
+LOGGER.setLevel(logging.INFO)
+
+
+def log_diagnostic(operation, error=None, *, field=None, reason=None):
+    """Log metadata only: backend messages/details/tracebacks may contain secrets."""
+    code = getattr(error, 'code', None)
+    # PostgREST and PostgreSQL codes only; never stringify arbitrary error data.
+    code = code if isinstance(code, str) and re.fullmatch(r'(?:PGRST\d{3}|[0-9A-Z]{5})', code) else 'unavailable'
+    status = getattr(error, 'status_code', None)
+    if status is None:
+        status = getattr(getattr(error, 'response', None), 'status_code', None)
+    status = status if type(status) is int and 100 <= status <= 599 else 'unavailable'
+    packages = {}
+    for package in ('supabase', 'postgrest', 'httpx'):
+        try:
+            installed = version(package)
+            packages[package] = installed if re.fullmatch(r'[0-9A-Za-z.+-]{1,40}', installed) else 'unknown'
+        except PackageNotFoundError:
+            packages[package] = 'not-installed'
+    exception = type(error).__name__ if error is not None else 'none'
+    exception = exception if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', exception) else 'unknown'
+    LOGGER.log(logging.ERROR if error is not None or reason else logging.INFO,
+               'preset_diagnostic operation=%s exception=%s api_code=%s http_status=%s field=%s reason=%s versions=%s',
+               operation, exception, code, status, field or '-', reason or '-', packages)
 
 # App state key, existing database column, management label.
 PRICE_FIELDS = [
@@ -43,7 +72,11 @@ def positive_whole_number(value):
 
 def bundles_per_square(row):
     # Old rows can omit the new field. A present but invalid value is an error.
-    return positive_whole_number(row.get('bundles_per_square', 3))
+    try:
+        return positive_whole_number(row.get('bundles_per_square', 3))
+    except PresetError:
+        log_diagnostic('validate_row', field='bundles_per_square', reason='null' if row.get('bundles_per_square') is None else 'invalid')
+        raise
 
 
 def price_value(value, label):
@@ -57,7 +90,15 @@ def price_value(value, label):
 
 
 def preset_prices(row):
-    return {key: price_value(row.get(column), label) for key, column, label in PRICE_FIELDS}
+    prices = {}
+    for key, column, label in PRICE_FIELDS:
+        try:
+            prices[key] = price_value(row.get(column), label)
+        except PresetError:
+            reason = 'missing' if column not in row else 'null' if row[column] is None else 'invalid'
+            log_diagnostic('validate_row', field=column, reason=reason)
+            raise
+    return prices
 
 
 def name_column(row):
@@ -78,8 +119,13 @@ def connect_presets(config, factory):
         key = config['SUPABASE_PUBLISHABLE_KEY']
     except Exception:
         raise PresetError('Configure SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in Streamlit Secrets to connect to the existing material_presets table.') from None
+    url = url.strip().rstrip('/') if isinstance(url, str) else url
+    key = key.strip() if isinstance(key, str) else key
     if not isinstance(url, str) or urlparse(url).scheme != 'https' or not urlparse(url).netloc:
         raise PresetError('SUPABASE_URL must be the HTTPS URL of the existing Supabase project.')
+    parsed = urlparse(url)
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise PresetError('SUPABASE_URL must be the project root HTTPS URL, without an API path, query, or credentials.')
     # Restrict the credential type so the app cannot accidentally bypass RLS.
     anon = False
     if isinstance(key, str) and key.count('.') == 2:
@@ -92,8 +138,11 @@ def connect_presets(config, factory):
     if not isinstance(key, str) or not (key.startswith('sb_publishable_') or anon):
         raise PresetError('Use a Supabase publishable or legacy anon key, never a secret or service-role key.')
     try:
-        return factory(url, key)
-    except Exception:
+        client = factory(url, key)
+        log_diagnostic('initialize_publishable' if key.startswith('sb_publishable_') else 'initialize_anon')
+        return client
+    except Exception as error:
+        log_diagnostic('initialize', error)
         raise PresetError('Could not connect to Supabase. Check the project URL and publishable key.') from None
 
 
@@ -104,9 +153,11 @@ class PresetStore:
     def list_presets(self):
         try:
             rows = self.client.table('material_presets').select('*').execute().data
-        except Exception:
+        except Exception as error:
+            log_diagnostic('select_material_presets', error)
             raise PresetError('Unable to read material_presets. Check the connection and SELECT permissions/RLS policies.') from None
         if not isinstance(rows, list) or any(not isinstance(row, dict) or row.get('id') is None for row in rows):
+            log_diagnostic('validate_response', reason='invalid_rows_or_missing_id')
             raise PresetError('Preset rows must have a stable id column.')
         return rows
 

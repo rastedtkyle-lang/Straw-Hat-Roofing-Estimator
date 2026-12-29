@@ -5,6 +5,7 @@ import math
 import unittest
 from copy import deepcopy
 from unittest.mock import MagicMock
+from types import SimpleNamespace
 from material_presets import (PresetError, PresetStore, PRICE_FIELDS, positive_whole_number,
                               bundles_per_square, connect_presets, activate_preset)
 from preset_management import render_management
@@ -17,6 +18,87 @@ def prices(row):
 
 
 class PresetTests(unittest.TestCase):
+    def test_query_diagnostics_expose_code_not_backend_secrets(self):
+        class APIError(Exception):
+            code = 'PGRST301'
+            response = SimpleNamespace(status_code=401)
+        error = APIError('Bearer private-token https://private-project.example customer-name')
+        error.details = {'apikey': 'private-key'}
+        client = FakeSupabase()
+        client.error = error
+        with self.assertLogs('material_presets', level='ERROR') as logs:
+            with self.assertRaises(PresetError):
+                PresetStore(client).list_presets()
+        output = '\n'.join(logs.output)
+        for expected in ['select_material_presets', 'exception=APIError', 'api_code=PGRST301', 'http_status=401', 'versions=']:
+            self.assertIn(expected, output)
+        for secret in ['private-token', 'private-project', 'customer-name', 'private-key', 'Traceback']:
+            self.assertNotIn(secret, output)
+
+    def test_initialization_diagnostics_and_publishable_key_passthrough(self):
+        config = {'SUPABASE_URL': ' https://example.supabase.co/ ',
+                  'SUPABASE_PUBLISHABLE_KEY': ' sb_publishable_test_placeholder '}
+        factory = MagicMock()
+        with self.assertLogs('material_presets', level='INFO') as logs:
+            connect_presets(config, factory)
+        factory.assert_called_once_with('https://example.supabase.co', 'sb_publishable_test_placeholder')
+        self.assertIn('initialize_publishable', str(logs.output))
+        self.assertNotIn('sb_publishable_test_placeholder', str(logs.output))
+        factory.side_effect = RuntimeError('private-key')
+        with self.assertLogs('material_presets', level='ERROR') as logs:
+            with self.assertRaises(PresetError):
+                connect_presets(config, factory)
+        self.assertIn('exception=RuntimeError', str(logs.output))
+        self.assertNotIn('private-key', str(logs.output))
+
+    def test_project_url_rejects_api_paths_and_embedded_credentials(self):
+        factory = MagicMock()
+        for suffix in ['/rest/v1', '?apikey=private', '#fragment']:
+            with self.assertRaises(PresetError):
+                connect_presets({'SUPABASE_URL': 'https://example.supabase.co' + suffix,
+                                 'SUPABASE_PUBLISHABLE_KEY': 'sb_publishable_test_placeholder'}, factory)
+        with self.assertRaises(PresetError):
+            connect_presets({'SUPABASE_URL': 'https://user:private@example.supabase.co',
+                             'SUPABASE_PUBLISHABLE_KEY': 'sb_publishable_test_placeholder'}, factory)
+        factory.assert_not_called()
+
+    def test_unstructured_error_fields_are_not_logged(self):
+        error = RuntimeError('private-message')
+        error.code = 'sb_publishable_private'
+        error.status_code = 'private-status'
+        client = FakeSupabase()
+        client.error = error
+        with self.assertLogs('material_presets', level='ERROR') as logs:
+            with self.assertRaises(PresetError):
+                PresetStore(client).list_presets()
+        self.assertNotIn('private', str(logs.output))
+        self.assertIn('api_code=unavailable', str(logs.output))
+
+    def test_null_and_missing_active_prices_have_separate_validation_diagnostics(self):
+        for value, reason in [(None, 'null'), ('bad', 'invalid'), ('missing', 'missing')]:
+            row = dict(DEFAULT_ROW, shingles_price=value)
+            if reason == 'missing':
+                row.pop('shingles_price')
+            client = FakeSupabase([row])
+            self.assertEqual(PresetStore(client).list_presets(), [row])
+            with self.assertLogs('material_presets', level='ERROR') as logs:
+                with self.assertRaises(PresetError):
+                    activate_preset({}, row)
+            self.assertIn('field=shingles_price reason=' + reason, str(logs.output))
+            self.assertEqual(client.writes, [])
+
+    def test_optional_nulls_and_zero_prices_are_preserved(self):
+        row = dict(DEFAULT_ROW, shingles_price=0, sheathing_price=None,
+                   misc_roof_penetrations_price=None, unknown_field=None)
+        row['preset_name'] = row.pop('name')
+        client = FakeSupabase([row])
+        loaded = PresetStore(client).list_presets()[0]
+        state = {}
+        self.assertEqual(activate_preset(state, loaded), 3)
+        self.assertEqual(state['prices']['shingles_material'], 0)
+        self.assertEqual(loaded, row)
+        self.assertEqual(client.writes, [])
+
     def test_create_and_reload_from_persistent_backend(self):
         client = FakeSupabase(editor=True)
         original = deepcopy(client.rows)
