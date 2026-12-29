@@ -8,6 +8,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+from preset_test_support import FakeSupabase
 
 APP = Path(__file__).resolve().parent / 'app.py'
 REPORT = '''Premium Report 9/30/2026 123 Main St Report: TEST-1
@@ -28,10 +29,15 @@ class StopApp(Exception):
     pass
 
 
-def run_app(inputs=None, source=None, report_text=REPORT, state=None):
+def run_app(inputs=None, source=None, report_text=REPORT, state=None, preset_client=None, secrets=None):
     inputs = inputs or {}
     st = MagicMock()
     st.session_state = state if state is not None else State()
+    st.secrets = {'SUPABASE_URL': 'https://example.supabase.co',
+                  'SUPABASE_PUBLISHABLE_KEY': 'sb_publishable_test_placeholder'} if secrets is None else secrets
+    st.sidebar.radio.side_effect = lambda label, options: inputs.get(label, options[0])
+    st.button.return_value = False
+    st.form_submit_button.return_value = False
     st.checkbox.side_effect = lambda label, **kw: inputs.get(label, kw["value"])
     st.stop.side_effect = StopApp
     st.number_input.side_effect = lambda label, **kw: inputs.get(label, kw['value'])
@@ -47,7 +53,9 @@ def run_app(inputs=None, source=None, report_text=REPORT, state=None):
     st.columns.side_effect = columns
     pdf = ModuleType('pypdf')
     pdf.PdfReader = lambda _: SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: report_text)])
-    with patch.dict(sys.modules, {'streamlit': st, 'pypdf': pdf}):
+    sb = ModuleType('supabase')
+    sb.create_client = lambda *args: preset_client if preset_client is not None else FakeSupabase()
+    with patch.dict(sys.modules, {'streamlit': st, 'pypdf': pdf, 'supabase': sb}):
         if source is None:
             result = runpy.run_path(str(APP))
         else:

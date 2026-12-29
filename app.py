@@ -5,6 +5,9 @@ from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 import streamlit as st
 from pypdf import PdfReader
+from supabase import create_client
+from material_presets import PresetStore, PresetError, connect_presets, activate_preset, display_name
+from preset_management import render_management
 
 st.set_page_config(page_title="Straw Hat Roofing Estimator", page_icon="🏠", layout="centered")
 
@@ -56,7 +59,34 @@ MATERIAL_PRICES = [
     ("delivery_material", "Delivery / job", 150.00),
 ]
 
+# A separate client per browser session prevents sharing authenticated sessions.
+try:
+    if "_preset_client" not in st.session_state:
+        st.session_state["_preset_client"] = connect_presets(st.secrets, create_client)
+    preset_store = PresetStore(st.session_state["_preset_client"])
+    material_presets = preset_store.list_presets()
+except PresetError as error:
+    st.error(str(error))
+    st.stop()
+
+screen = st.sidebar.radio("Screen", ["Estimate", "Manage material presets"])
+if screen == "Manage material presets":
+    render_management(st, preset_store, material_presets)
+    st.stop()
+if not material_presets:
+    st.error("No material presets are available. Check SELECT permissions or ask an authorized editor to create a preset.")
+    st.stop()
+
 with st.expander("Material Pricing", expanded=False):
+    presets_by_id = {row["id"]: row for row in material_presets}
+    selected_preset_id = st.selectbox("Material preset", list(presets_by_id),
+                                      format_func=lambda value: display_name(presets_by_id[value]))
+    try:
+        preset_bundles_per_square = activate_preset(st.session_state, presets_by_id[selected_preset_id])
+    except PresetError as error:
+        st.error(str(error))
+        st.stop()
+    st.caption("Saved prices load when a preset is selected. Price edits here apply only to this estimate; use Manage material presets to save changes.")
     for key, label, default in MATERIAL_PRICES:
         p[key] = st.number_input(
             label, min_value=0.0, value=p.get(key, default), step=0.50,
@@ -161,7 +191,8 @@ import math
 
 waste = st.number_input("Shingle waste %", value=6.0)
 order_squares = d["squares"] * (1 + waste / 100)
-shingle_bundles = math.ceil(order_squares * 3)
+# Decimal arithmetic avoids rounding an exact whole-bundle result up again.
+shingle_bundles = math.ceil(Decimal(str(d["squares"])) * (1 + Decimal(str(waste)) / 100) * preset_bundles_per_square)
 shingle_cost = shingle_bundles * p["shingles_material"]
 starter_bundles = math.ceil(d["eave"] / 100)
 starter_cost = starter_bundles * p["starter_material"]
@@ -177,13 +208,13 @@ underlayment_cost = underlayment_rolls * p["underlayment_material"]
 ice_water_rolls = math.ceil((d["eave"] * 2 + d["valley"] * 2) / 65)
 ice_water_cost = ice_water_rolls * p["ice_water_material"]
 drip_edge_pieces = math.ceil(d["drip"] / (119 / 12))
-drip_edge_cost = drip_edge_pieces * 12.00
+drip_edge_cost = drip_edge_pieces * p["drip_edge_material"]
 step_flashing_pieces = math.ceil((d["step"] * 12) / 5)
-step_flashing_cost = step_flashing_pieces * 0.58
+step_flashing_cost = step_flashing_pieces * p["step_flashing_material"]
 shingle_nail_boxes = math.ceil(d["squares"] / 15)
 shingle_nail_cost = shingle_nail_boxes * p["shingle_nails_material"]
 ridge_nail_rolls = math.ceil((d["ridge"] + d["hip"]) / 15)
-ridge_nail_cost = ridge_nail_rolls * 2.50
+ridge_nail_cost = ridge_nail_rolls * p["ridge_nails_material"]
 henry_tubes = math.ceil(d["squares"] / 10)
 henry_cost = henry_tubes * p["wet_patch_material"]
 valley_type = st.selectbox("Valley material", ["Hidden Valley", "W-Valley"])
