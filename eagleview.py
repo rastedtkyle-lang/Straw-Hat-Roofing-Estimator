@@ -1,37 +1,107 @@
 """Conservative EagleView summary parsing; never backfill structures from totals."""
 import re
+import unicodedata
+import math
 
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 FIELDS = {
-    "sqft": ("Roof area", r"Total\s+(?:Roof\s+)?Area(?:\s*\(All\s+Pitches\))?"),
-    "ridge": ("Ridges", r"Ridges?"),
-    "hip": ("Hips", r"Hips?"),
-    "valley": ("Valleys", r"Valleys?"),
-    "eave": ("Eaves", r"Eaves(?:\s*/\s*Starter)?"),
-    "rake": ("Rakes", r"Rakes?"),
+    "sqft": ("Roof area", r"(?:Total\s+(?:Roof\s+)?Area|Roof\s+Area)(?:\s*\(All\s+Pitches\))?"),
+    "ridge": ("Ridges", r"(?:Total\s+)?Ridges?(?:\s+Length)?"),
+    "hip": ("Hips", r"(?:Total\s+)?Hips?(?:\s+Length)?"),
+    "valley": ("Valleys", r"(?:Total\s+)?Valleys?(?:\s+Length)?"),
+    "eave": ("Eaves", r"(?:Total\s+)?Eaves?(?:\s*[/&]\s*Starter)?(?:\s+Length)?"),
+    "rake": ("Rakes", r"(?:Total\s+)?Rakes?(?:\s+Length)?"),
     "drip": ("Drip edge", r"Drip\s+Edge(?:\s*\(Eaves\s*\+\s*Rakes\))?"),
     "flashing": ("Flashing", r"(?<!Step )(?<!Step\n)\bFlashing"),
-    "step": ("Step flashing", r"Step\s+Flashing"),
+    "step": ("Step flashing", r"Step[-\s]+Flashing"),
     "pitch": ("Pitch", r"(?:Predominant\s+)?Pitch"),
-    "penetrations": ("Penetrations", r"Total\s+Penetrations"),
+    "penetrations": ("Penetrations", r"(?:Total\s+Penetrations|Penetration\s+Count|Number\s+of\s+Penetrations)"),
 }
-STRUCTURE = r"\bStructure\s*#?\s*(\d+)\b"
+STRUCTURE = r"\b(?:Structure|Building)\s*(?:#|No\.?)?\s*(\d+)\b"
 COMBINED = r"(?:Combined(?:\s+(?:Report\s+)?Totals?)?|(?:Totals?\s*[-:]?\s*)?(?:All\s+Structures|All\s+Buildings)|Total\s*\(All\s+Structures\))"
 HEADER = re.compile(rf"{STRUCTURE}|{COMBINED}|\bTotals?(?!\s+(?:Penetrations|Area|Roof)\b)(?=[ \t]*(?:$|\n))", re.I | re.M)
 # Only explicit measurement assignments are data. Words in pitch/waste
 # tables, footnotes, and segment counts must not become new measurements.
 LABEL = re.compile("|".join(f"(?P<{key}>{pattern})(?=[\\s†‡�*]*[:=])" for key, (_, pattern) in FIELDS.items()), re.I)
-SUMMARY = re.compile(r"^[ \t]*Report[ \t]+Summary[ \t]*$", re.I | re.M)
-EXTENDED = re.compile(r"Extended\s+Coverage\s+2D\s+Report", re.I)
+SUMMARY = re.compile(r"^[ \t]*(?:Report\s+Summary|Roof\s+Summary|Measurements?\s+Summary|Roof\s+Measurements)[ \t:]*$", re.I | re.M)
+PANEL = re.compile(r'^[ \t]*Lengths,?\s+Areas,?\s+and\s+Pitches[ \t:]*$', re.I | re.M)
+EXTENDED = re.compile(r"Extended\s+Coverage(?:\s+2D)?\s+Report", re.I)
+
+
+def normalize_text(text):
+    # Keep page/line boundaries; never perform OCR digit substitutions.
+    text = re.sub(r'(?<=\d)[\u00a0\u202f](?=\d{3}(?:\D|$))', '', text)
+    text = unicodedata.normalize('NFKC', text).replace('\r\n', '\n').replace('\r', '\n')
+    text = text.translate(str.maketrans({'−': '-', '–': '-', '—': '-', '′': "'"}))
+    # Canonicalize explicit one-line label/value and unit-header rows.
+    aliases = '|'.join(f'(?P<{key}>{pattern})' for key, (_, pattern) in FIELDS.items())
+    line_pattern = re.compile(r'^\s*(?:' + aliases + r')\s*(?:\((?P<unit>sq\.?\s*ft\.?|ft2|ft|LF|feet)\))?\s*[†‡�*]*\s*(?:[:=|\t]|\s)\s*(?P<tail>.+)$', re.I)
+    lines = []
+    for line in text.split('\n'):
+        match = line_pattern.fullmatch(line)
+        if match:
+            key = next((k for k in FIELDS if match.group(k)), None)
+            tail = match.group('tail')
+            unit = match.group('unit')
+            if unit:
+                # Unit is explicit in the heading, not inferred from the field.
+                cells = re.split(r'\s*\|\s*|\t+|\s{2,}', tail.strip())
+                if len(cells) == 1 and re.fullmatch(r'[\d., ]+', tail):
+                    cells = tail.split()
+                tail = ' | '.join(cell + ' ' + unit if re.fullmatch(NUMBER, cell) else cell for cell in cells)
+            if unit or re.match(rf'^(?:{NUMBER}|N/A|[-?])', tail, re.I):
+                line = match.group(key) + ' = ' + tail
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def structure_table(text):
+    """Convert explicit delimited structure-per-row tables to scoped assignments.
+
+    Do not reconstruct columns from flattened whitespace: missing cells would
+    shift values between fields. Such tables stay flagged for manual entry.
+    """
+    lines = text.splitlines()
+    output = []
+    columns = None
+    for line in lines:
+        cells = [cell.strip() for cell in re.split(r'\||\t', line.strip().strip('|'))]
+        if len(cells) > 1 and re.fullmatch(r'(?:Structure|Building)(?:\s*(?:#|No\.?))?', cells[0], re.I):
+            columns = []
+            for cell in cells[1:]:
+                unit_match = re.search(r'\((sq\.?\s*ft\.?|ft2|ft|LF|feet)\)', cell, re.I)
+                label = re.sub(r'\([^)]*\)', '', cell).strip()
+                if label.lower() == 'area':
+                    label = 'Roof Area'
+                key = next((key for key, (_, pattern) in FIELDS.items() if re.fullmatch(pattern, label, re.I)), None)
+                columns.append((key, unit_match.group(1) if unit_match else ''))
+            if not any(key for key, _ in columns):
+                columns = None
+            continue
+        if columns and len(cells) == len(columns) + 1 and re.fullmatch(r'\d+|All Structures|Total|Combined', cells[0], re.I):
+            output.append('Structure #' + cells[0] if cells[0].isdigit() else 'All Structures')
+            for (key, unit), cell in zip(columns, cells[1:]):
+                if key:
+                    label = {'sqft': 'Total Area', 'penetrations': 'Total Penetrations'}.get(key, FIELDS[key][0])
+                    output.append(f'{label} = {cell} {unit}')
+            continue
+        if columns and len(cells) > 1 and cells[0].isdigit():
+            # Retain the identifier but no shifted measurements from a bad row.
+            output.append('Structure #' + cells[0])
+            output.append('Total Area = N/A')
+            continue
+        columns = None
+        output.append(line)
+    return '\n'.join(output)
 
 
 def extended_summary(text):
-    """EC2D puts property Notes before its measurement panel, unlike Premium.
+    """Property notes may precede a measurement panel in either report family.
 
     Only exempt Notes followed by the explicit panel heading with no intervening
     measurements or structure headers. Preserve all other summary boundaries.
     """
-    pattern = re.compile(r'\n[ \t]*Notes[ \t]*\n(.*?)\n[ \t]*Lengths,?\s+Areas\s+and\s+Pitches\b', re.I | re.S)
+    pattern = re.compile(r'\n[ \t]*Notes[ \t]*\n(.*?)\n[ \t]*Lengths,?\s+Areas,?\s+and\s+Pitches\b', re.I | re.S)
     def replace(match):
         if LABEL.search(match.group(1)) or HEADER.search(match.group(1)):
             return match.group(0)
@@ -43,18 +113,44 @@ def empty_measurements():
     return {key: None for key in FIELDS}
 
 
+def measurement_regions(text):
+    """End each structure's panel at its notes, not the entire multi-block page."""
+    text = re.split(r'\n\s*(?:Length Diagram|Area Diagram|Pitch Diagram)\b', text, maxsplit=1, flags=re.I)[0]
+    starts = {0, len(text)}
+    starts.update(m.start() for m in re.finditer(
+        rf'^[ \t]*(?:{STRUCTURE}|{COMBINED})(?:[ \t]+Totals)?[ \t]*$', text, re.I | re.M))
+    positions = sorted(starts)
+    return '\n'.join(re.split(r'\n\s*(?:Notes|Disclaimer)\b', text[start:end], maxsplit=1, flags=re.I)[0]
+                     for start, end in zip(positions, positions[1:]))
+
+
 def values_for(key, text):
     # A dash, absent value or malformed unit is not a measured zero.
     text = text.strip(" \t\r\n:=†‡*|")
     if key == "pitch":
-        return [re.sub(r"\s+", "", value) for value in re.findall(r"\d+\s*/\s*\d+", text)]
-    if key == "penetrations":
-        pattern = rf"(?<![\d./-])({NUMBER})(?![\d./])"
+        pattern = r'(\d+\s*/\s*[1-9]\d*)(?!\d)'
+    elif key == "penetrations":
+        pattern = rf"({NUMBER})(?![\d./])"
     elif key == "sqft":
-        pattern = rf"(?<![\d.-])({NUMBER})\s*(?:sq\.?\s*ft\.?|ft²|square\s+feet)"
+        pattern = rf"({NUMBER})\s*(?:sq\.?\s*ft\.?|ft[²2]|square\s+feet)"
     else:
-        pattern = rf"(?<![\d.-])({NUMBER})\s*(?:ft\.?|LF|feet)\b"
-    return [float(value.replace(',', '')) for value in re.findall(pattern, text, re.I)]
+        pattern = rf"({NUMBER})\s*(?:ft\.?\b|LF\b|feet\b|')"
+    values = []
+    while text:
+        match = re.match(pattern, text, re.I)
+        if not match:
+            break
+        value = re.sub(r'\s+', '', match.group(1))
+        value = value if key == 'pitch' else float(value.replace(',', ''))
+        if key != 'pitch' and not math.isfinite(value):
+            return []
+        if key == 'penetrations' and not value.is_integer():
+            return []
+        values.append(value)
+        text = text[match.end():].lstrip(' \t\r\n|')
+        # Segment counts are annotations, not additional length measurements.
+        text = re.sub(r'^\([^)]*\)\.?\s*', '', text)
+    return values
 
 
 def rows(text):
@@ -62,6 +158,8 @@ def rows(text):
     # becoming regular flashing. Stop each value at the next measurement label.
     matches = list(LABEL.finditer(text))
     for index, match in enumerate(matches):
+        if re.search(r'(?:Ridges?|Hips?)\s*/\s*$', text[max(0, match.start()-30):match.start()], re.I):
+            continue  # Ridges/Hips is not a separate measured hip or ridge length.
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         yield match.lastgroup, text[match.end():end]
 
@@ -83,6 +181,7 @@ def read_block(text):
 
 
 def parse_eagleview(text):
+    text = normalize_text(text)
     extended = bool(EXTENDED.search(text))
     address = re.search(r"Premium Report\s+\d{1,2}/\d{1,2}/\d{4}\s+(.+?)\s+Report:", text, re.I | re.S)
     if extended:
@@ -94,14 +193,16 @@ def parse_eagleview(text):
         "format": 'Extended Coverage 2D' if extended else 'Premium' if re.search(r'Premium\s+Report', text, re.I) else 'Unknown',
         "structures": {}, "combined": empty_measurements(),
         "warnings": [], "rounding_notes": [],
+        "source_pages": [],
     }
     # PDF pages stay separate so a following diagram cannot supply missing data.
     pages = text.split('\f')
-    summary_pages = [page for page in pages if SUMMARY.search(page)]
+    summary_pages = [page for page in pages if SUMMARY.search(page) or PANEL.search(page)]
     if summary_pages:
-        sections = [page[SUMMARY.search(page).end():] for page in summary_pages]
+        sections = [page[SUMMARY.search(page).end():] if SUMMARY.search(page) else page for page in summary_pages]
+        report['source_pages'] = [i + 1 for i, page in enumerate(pages) if SUMMARY.search(page) or PANEL.search(page)]
     else:
-        sections = [text]
+        sections = [page for page in pages if not re.search(r'(?im)^\s*(?:Length|Area|Pitch|Notes)\s+Diagram\s*$', page)]
         if re.search(STRUCTURE, text, re.I):
             report['warnings'].append('Report Summary heading not found; verify the numbered structure measurements.')
     records = {}
@@ -121,10 +222,9 @@ def parse_eagleview(text):
             target[key] = None
 
     for section in sections:
-        if extended:
-            section = extended_summary(section)
-        # Known next-section headings terminate a summary in flattened text.
-        section = re.split(r'\n\s*(?:Length Diagram|Area Diagram|Pitch Diagram|Notes|Disclaimer)\b', section, maxsplit=1, flags=re.I)[0]
+        section = structure_table(section)
+        section = extended_summary(section)
+        section = measurement_regions(section)
         headers = list(HEADER.finditer(section))
         if not headers:
             data, conflicts = read_block(section)
@@ -168,9 +268,16 @@ def parse_eagleview(text):
             report['structures'][identifier] = data
         for key in poisoned[identifier]:
             report['warnings'].append(f'{"Combined report" if identifier == "combined" else f"Structure #{identifier}"}: conflicting {FIELDS[key][0]}; no value selected.')
+    if not report['structures'] and any(v is not None for v in report['combined'].values()) and not re.search(STRUCTURE, text, re.I):
+        # An unsplit report is usable as a whole, never as invented substructures.
+        report['structures'][1] = report['combined'].copy()
+        report['scope'] = 'whole_report'
+        report['warnings'].append('Only whole-report totals are provided. Structure #1 represents the entire report; individual buildings cannot be selected separately.')
     if not report['structures']:
         report['structures'][1] = empty_measurements()
         report['warnings'].append('No unambiguous structure measurements found. Enter measurements manually.')
+    if not text.strip():
+        report['warnings'].append('No selectable PDF text found. This may be a scanned report; provide a text-enabled PDF or enter measurements manually. OCR is not enabled.')
     for identifier, data in report['structures'].items():
         for key, value in data.items():
             if value is None:
