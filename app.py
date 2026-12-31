@@ -189,7 +189,11 @@ st.write(f'**Report:** {d["report"] or "Not detected"}')
 st.write("**Selected structures:** " + ", ".join(f"Structure #{identifier}" for identifier in selected_ids))
 import math
 
-waste = st.number_input("Shingle waste %", value=6.0)
+waste = st.number_input("Shingle waste %", min_value=0.0, value=6.0)
+# Validate again before arithmetic, even if an invalid value bypasses the widget.
+if isinstance(waste, bool) or not isinstance(waste, (int, float)) or not math.isfinite(waste) or waste < 0:
+    st.error("Shingle waste must be a finite percentage of zero or greater.")
+    st.stop()
 order_squares = d["squares"] * (1 + waste / 100)
 # Decimal arithmetic avoids rounding an exact whole-bundle result up again.
 shingle_bundles = math.ceil(Decimal(str(d["squares"])) * (1 + Decimal(str(waste)) / 100) * preset_bundles_per_square)

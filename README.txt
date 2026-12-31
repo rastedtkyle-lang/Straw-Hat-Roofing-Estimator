@@ -23,7 +23,7 @@ SUPABASE MATERIAL PRESETS
 - The app connects only to the existing public.material_presets table. It does not create a replacement database, seed presets, delete rows, or overwrite the existing Tamko (Gulf Eagle) preset.
 - Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in Streamlit Secrets (no section heading). For local development use .streamlit/secrets.toml, which is ignored by Git. For hosting use the Streamlit app's secret settings. Never commit real values.
 - Use a publishable key or legacy anon key. Secret/service-role keys are rejected because they bypass Row Level Security (RLS).
-- No local Supabase secrets were available during implementation. The live schema, saved rows, Auth users, and RLS policies must be verified in the existing project before deployment. No live database changes have been made.
+- No local Supabase secrets were available during implementation. The owner has since confirmed successful live testing in the deployed app (see the dated verification results below). This documentation review made no production database or configuration changes.
 
 SCHEMA AND BACKWARD COMPATIBILITY
 - Rows require an id column and either name or preset_name. The prior integration used the existing price columns below; no renaming or migration of saved prices is performed:
@@ -39,8 +39,8 @@ PRESET MANAGEMENT AND ACCESS CONTROL
 - Select Manage material presets in the sidebar to create or edit presets. This is a separate screen from estimating.
 - Create/invite authorized users in the existing project's Supabase Auth administration. Set app_metadata.can_manage_material_presets to the JSON boolean true through a trusted administrator. Do not put this permission in user_metadata, which users can edit themselves. There is no public sign-up or self-granting editor role in this app.
 - The editor signs in with Supabase Auth email/password. The app verifies the user with auth.get_user() when showing management and again before every write. Auth clients are stored per Streamlit session and never globally cached/shared.
-- Database RLS is mandatory: the UI alone cannot secure direct API requests. Review supabase/preset_editor_policies.sql against the existing schema and policies, then have a database administrator apply it if appropriate. It provides restrictive write guards as well as explicit editor permissions, without deleting presets. It has NOT been executed by this change.
-- Anonymous and authenticated estimating users need SELECT permission and a SELECT RLS policy. Only editors should have INSERT/UPDATE access. Test anonymous, signed-in non-editor, and editor requests directly against Supabase before deployment. The app does not support deleting presets.
+- Database RLS is mandatory: the UI alone cannot secure direct API requests. The existing production policies have passed the owner-reported security tests below. supabase/preset_editor_policies.sql is a reference, not an automatic migration or a requirement to replace the working policies. It has NOT been executed by this review.
+- Anonymous and authenticated estimating users need SELECT permission and a SELECT RLS policy. Only editors should have INSERT/UPDATE access. Repeat access-control checks after any future authorization or policy changes. The app does not support deleting presets.
 - The SQL reference permits all estimating users to read material prices. Review this read-access decision for your deployment. Service-role credentials must never be used by this app.
 - No email/password or raw connection exceptions are displayed or logged by application code. Password inputs clear after submission.
 
@@ -60,5 +60,27 @@ VERIFICATION
 - SUPABASE_URL must be the project root HTTPS URL, not a /rest/v1 endpoint. Surrounding secret whitespace and a trailing URL slash are normalized. Active prices that are missing/NULL/invalid stop estimation with field diagnostics rather than guessing a price; zero prices and unused nullable columns are preserved. A query failure occurs before this validation.
 - Run all offline tests with: python -m unittest discover -v
 - Tests use a Supabase test double only. They cover persistence requests, validation, authorization, editing, legacy rows, switching, calculation totals and the existing estimator suite. They do not prove live RLS configuration or deployed connectivity.
-- Before deployment verify the actual saved Tamko prices, 3/4/5-bundle calculations, user permissions, saving/reloading in a new browser session, and rejected non-editor API writes.
+- Repeat the live preset and access-control checks after future integration changes; the completed checks are recorded below.
 - This MVP does not save jobs/customers between sessions.
+
+LIVE VERIFICATION REPORTED BY THE OWNER — 2026-12-30
+- Preset creation and retrieval work against the existing Supabase database.
+- Shingle calculations passed with 3, 4, and 5 bundles per square.
+- Material costs, sales tax, and estimate totals update correctly.
+- All four unauthorized creation and editing security tests passed. The individual test procedures were not supplied in this review, so no additional coverage is implied.
+- Authorized editing was tested through the deployed Streamlit app.
+- These results were reported by the owner, not independently rerun against production during this documentation review. The earlier connection failure is not currently reproduced by the reported live tests; its original cause has not been established here.
+
+AUTOMATED VERIFICATION AND CODE REVIEW — 2026-12-30
+- Reviewed main at c825f60. The working tree was clean before this README update and matched the locally recorded origin/main; the remote was not fetched during this review.
+- Ran the entire automated suite with python -m unittest discover -q: 64 tests passed. These tests use offline Streamlit/Supabase doubles and are separate from the owner-reported live verification above.
+- No functional code, roofing formulas, database records, credentials, or security policies were changed by this review. Only this README was updated; nothing was committed or pushed.
+- The review found that negative waste could produce negative shingle quantities and costs. This issue is addressed by the subsequent validation update below.
+- Diagnostic coverage improvement: failed sign-in and save operations still return safe generic errors without the structured server diagnostics used for failed reads. Consider extending the same metadata-only logging to those operations, without logging credentials or row values.
+- Reproducibility improvement: requirements.txt allows any Supabase 2.x release. Record and pin the version proven in the deployed environment before a future dependency update; no dependency versions were changed here.
+
+WASTE VALIDATION UPDATE — 2026-12-30
+- Shingle waste accepts zero and positive finite percentages only. The input has a zero minimum, and a separate guard before calculation rejects negative, NaN, infinite, or missing values with a clear error. Invalid values cannot produce material quantities, totals, or an exported proposal.
+- The default remains 6%. Manually entering 8% for a hip roof remains supported. The existing code does not automatically select 8% based on hip measurements; this update does not add that behavior.
+- Added four automated tests covering the input minimum/default, zero and positive boundaries, negative/non-finite rejection even when widget limits are bypassed, and 8% hip-roof waste without changing other material quantities or labor.
+- Full automated suite after this update: 68 tests passed. No other roofing calculations, prices, database records, security policies, or dependency versions changed. This update has not been committed or pushed.

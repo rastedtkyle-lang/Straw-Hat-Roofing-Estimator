@@ -65,6 +65,47 @@ def run_app(inputs=None, source=None, report_text=REPORT, state=None, preset_cli
 
 
 class EstimatorTests(unittest.TestCase):
+    def test_waste_ui_minimum_and_existing_default(self):
+        result, st = run_app()
+        call = next(c for c in st.number_input.call_args_list if c.args[0] == 'Shingle waste %')
+        self.assertEqual(call.kwargs['min_value'], 0.0)
+        self.assertEqual(call.kwargs['value'], 6.0)
+        self.assertEqual(result['waste'], 6.0)
+        self.assertEqual(result['shingle_bundles'], 64)
+
+    def test_waste_zero_and_positive_boundaries(self):
+        for waste, bundles in [(0.0, 60), (-0.0, 60), (0.001, 61), (6.0, 64), (8.0, 65), (100.0, 120)]:
+            with self.subTest(waste=waste):
+                result, _ = run_app({'Shingle waste %': waste})
+                self.assertEqual(result['shingle_bundles'], bundles)
+                self.assertEqual(result['shingle_cost'], bundles * 39.50)
+
+    def test_invalid_waste_cannot_reach_calculations_or_export(self):
+        # The test double bypasses widget limits to exercise the arithmetic guard.
+        for waste in [-0.001, -1.0, -100.0, -150.0, float('nan'), float('inf'), -float('inf'), None]:
+            with self.subTest(waste=waste):
+                source = APP.read_text(encoding='utf-8')
+                # Capture globals on stop to prove no quantities/totals were produced.
+                with patch('builtins.exec', wraps=exec) as execute:
+                    with self.assertRaises(StopApp):
+                        run_app({'Shingle waste %': waste}, source=source)
+                namespace = next(c.args[1] for c in execute.call_args_list
+                                 if getattr(c.args[0], 'co_filename', None) == 'remote_app.py')
+                namespace['st'].error.assert_called_with('Shingle waste must be a finite percentage of zero or greater.')
+                namespace['st'].download_button.assert_not_called()
+                for name in ['order_squares', 'shingle_bundles', 'shingle_cost', 'grand_total']:
+                    self.assertNotIn(name, namespace)
+
+    def test_eight_percent_hip_waste_preserves_other_quantities(self):
+        baseline, _ = run_app()
+        result, _ = run_app({'Shingle waste %': 8.0})
+        self.assertGreater(result['d']['hip'], 0)
+        self.assertEqual(result['shingle_bundles'], 65)
+        for name in ['starter_bundles', 'ridge_cap_bundles', 'underlayment_rolls',
+                     'ice_water_rolls', 'shingle_nail_boxes', 'ridge_nail_rolls',
+                     'henry_tubes', 'valley_quantity', 'labor_total']:
+            self.assertEqual(result[name], baseline[name])
+
     def test_default_subtotal_tax_and_export(self):
         result, st = run_app()
         subtotal = (64*39.50 + 79.50 + 2*87.50 + 2*77.50 + 5*77.50
