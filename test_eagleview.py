@@ -31,8 +31,97 @@ Total Penetrations = 4
 '''
 MULTI = META + 'Report Summary\nAll Structures\n' + COMBINED + 'Structure #1\n' + ONE + 'Structure #2\n' + TWO
 
+# Synthetic metadata and measurement-only layout; no customer identifiers.
+EC_META = 'Extended Coverage 2D Report\nJanuary 1, 2026\nExample property\nReport Details Report:TEST-EC\n'
+EC_SUMMARY = '''Report Summary
+Below is a measurement summary of the values presented in this report.
+Total Roof Facets = 10
+Notes
+Property observations appear before the measurement panel.
+Lengths, Areas and Pitches
+Ridges = 119 ft (5 Ridges)
+Hips = 0 ft (0 Hips).
+Valleys = 75 ft (7 Valleys)
+Rakes* = 161 ft (13 Rakes)
+Eaves/Starter** = 146 ft (12 Eaves)
+Drip Edge (Eaves + Rakes) = 307 ft (25
+Lengths)
+Parapet Walls = 0 (0 Lengths).
+Flashing = 6 ft (3 Lengths)
+Step flashing = 33 ft (4 Lengths)
+Total Area = 3,105 sq ft
+Predominant Pitch = 5/12
+Disclaimer: Field verification recommended.
+'''
+
 
 class StructureExtractionTests(unittest.TestCase):
+    def test_extended_summary_measurements_and_missing_penetrations(self):
+        report = parse_eagleview(EC_META + EC_SUMMARY)
+        self.assertEqual(report['format'], 'Extended Coverage 2D')
+        self.assertEqual(report['address'], 'Example property')
+        self.assertEqual(report['report'], 'TEST-EC')
+        self.assertEqual(report['structures'][1], dict(sqft=3105, ridge=119,
+            hip=0, valley=75, rake=161, eave=146, drip=307, flashing=6,
+            step=33, pitch='5/12', penetrations=None))
+        self.assertEqual(report['warnings'], ['Structure #1: missing Penetrations.'])
+        with self.assertRaises(StopApp):
+            run_app(report_text=EC_META + EC_SUMMARY)
+        result, _ = run_app({'Penetrations': 2.0,
+            'I have reviewed the flagged measurements for the selected structures': True},
+            report_text=EC_META + EC_SUMMARY)
+        self.assertEqual(result['d']['squares'], 31.05)
+        self.assertEqual(result['d']['penetrations'], 2)
+        self.assertEqual(result['labor_total'], 31.05*325 + 307*2)
+
+    def test_extended_cover_diagrams_and_waste_tables_do_not_supply_values(self):
+        cover = EC_META + 'Total Area = 9999 sq ft\nPredominant Pitch = 9/12\n'
+        waste = 'Areas per Pitch\nRoof Pitches 5/12\n3104.3\nWaste Calculation\nSquares * 31.33 32.66\n'
+        report = parse_eagleview(cover + '\fLength Diagram\nHips = 999 ft\nTotal Penetrations = 99\f' + waste + EC_SUMMARY)
+        self.assertEqual(report['structures'][1]['sqft'], 3105)
+        self.assertEqual(report['structures'][1]['hip'], 0)
+        self.assertIsNone(report['structures'][1]['penetrations'])
+
+    def test_extended_numbered_structures_and_combined_totals(self):
+        def page(identifier, measurements):
+            return 'Report Summary\n' + identifier + '\nNotes\nProperty observations.\nLengths, Areas and Pitches\n' + measurements
+        text = EC_META + page('Structure #1', ONE) + '\f' + page('Structure #2', TWO) + '\f' + page('All Structures', COMBINED)
+        report = parse_eagleview(text)
+        self.assertEqual(report['structures'], parse_eagleview(MULTI)['structures'])
+        self.assertEqual(report['warnings'], [])
+        for selected, expected in [([1], 20), ([2], 5), ([1, 2], 25)]:
+            result, _ = run_app({f'Structure #{i}': i in selected for i in [1, 2]}, report_text=text)
+            self.assertEqual(result['d']['squares'], expected)
+        incomplete = parse_eagleview(text.replace('Hips = 0 ft', 'Hips = N/A', 1))
+        self.assertIsNone(incomplete['structures'][1]['hip'])
+        self.assertEqual(incomplete['combined']['hip'], 8)
+
+    def test_extended_missing_values_and_trailing_notes_remain_missing(self):
+        text = EC_META + EC_SUMMARY.replace('Hips = 0 ft (0 Hips).', 'Hips = N/A')
+        text = text.replace('Disclaimer:', 'Notes\nHips = 999 ft\nDisclaimer:')
+        report = parse_eagleview(text)
+        self.assertIsNone(report['structures'][1]['hip'])
+        self.assertIsNone(report['structures'][1]['penetrations'])
+
+    def test_extended_table_and_repeated_summary_preserve_structure_scope(self):
+        expected = parse_eagleview(MULTI)
+        table = EC_META + 'Report Summary\nStructure #1 Structure #2 All Structures\n'
+        for key, (label, _) in FIELDS.items():
+            label = 'Total Area' if key == 'sqft' else 'Total Penetrations' if key == 'penetrations' else label
+            values = [expected['structures'][1][key], expected['structures'][2][key], expected['combined'][key]]
+            unit = ' sq ft' if key == 'sqft' else '' if key in ('pitch', 'penetrations') else ' ft'
+            table += label + ' = ' + ' '.join(str(v) + unit for v in values) + '\n'
+        parsed = parse_eagleview(table + '\f' + table)
+        self.assertEqual(parsed['structures'], expected['structures'])
+        self.assertEqual(parsed['warnings'], [])
+        self.assertEqual(aggregate_structures(parsed, parsed['structures'])['sqft'], 2500)
+
+    def test_premium_format_detection_and_notes_boundary_unchanged(self):
+        report = parse_eagleview(META + 'Report Summary\n' + ONE + '\nNotes\nHips = 999 ft')
+        self.assertEqual(report['format'], 'Premium')
+        self.assertEqual(report['structures'][1]['hip'], 0)
+        self.assertEqual(report['warnings'], [])
+
     def test_single_legacy_report(self):
         report = parse_eagleview(REPORT)
         self.assertEqual(list(report['structures']), [1])

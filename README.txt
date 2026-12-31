@@ -63,6 +63,16 @@ VERIFICATION
 - Repeat the live preset and access-control checks after future integration changes; the completed checks are recorded below.
 - This MVP does not save jobs/customers between sessions.
 
+EAGLEVIEW REPORT FORMATS
+- Automatically recognizes Premium Report and Extended Coverage 2D Report headings. Both use explicit summary measurement assignments; pitch/waste tables and diagrams are not substitutes for missing summary measurements.
+- Extended Coverage summaries can place property Notes before Lengths, Areas and Pitches. The parser preserves this measurement panel while retaining the existing trailing-notes/disclaimer boundaries. The Extended Coverage cover format also supplies report/address metadata without confusing preparer contact details with the property.
+- Numbered structures in blocks or column tables remain separately selectable. Combined report totals are never copied into individual structures or added again. Repeated summaries are not double counted; missing/conflicting values require manual review and entry. Reports without separate structure measurements cannot be split into invented structures.
+- Local verification against the supplied Extended Coverage PDF found: roof area 3,105 sq ft (31.05 squares), ridges 119 ft, hips 0 ft, valleys 75 ft, rakes 161 ft, eaves 146 ft, drip edge 307 ft, flashing 6 ft, step flashing 33 ft, and pitch 5/12. Penetrations are not provided and remain blank, requiring manual entry before estimating. The report recommends field verification; its 31.33-square waste-table entry is not used instead of actual area / 100.
+- The supplied Premium PDF still extracts two structures with areas 3,816 and 1,210 sq ft. All pre-existing parser outputs were compared to the committed parser and remained identical, including four combined-versus-structure rounding notes. The selected-structure sum remains 5,026 sq ft rather than substituting the combined rounded 5,027 sq ft.
+- Six new regression tests cover Extended Coverage measurements, missing data, manual entry, unrelated page/table exclusion, multiple structures, repeated summaries, and unchanged Premium boundaries. All 74 automated tests passed. Actual PDF extraction was checked separately with pypdf, and the relevant summary pages were visually inspected.
+- Fixtures contain synthetic metadata and measurement-only examples. Customer PDFs, property addresses, report identifiers, contact details, and coordinates were not added to the repository. Tests do not require the original PDFs.
+- Limitations: scanned/image-only reports require manual entry (no OCR); unrecognized or ambiguous layouts may need manual correction. Multi-structure Extended Coverage coverage is tested with synthetic layouts because the supplied Extended Coverage sample contains only one unnumbered summary. Roofing formulas, prices, labor, Supabase integration, and security policies are unchanged.
+
 LIVE VERIFICATION REPORTED BY THE OWNER — 2026-12-30
 - Preset creation and retrieval work against the existing Supabase database.
 - Shingle calculations passed with 3, 4, and 5 bundles per square.

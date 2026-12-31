@@ -22,6 +22,21 @@ HEADER = re.compile(rf"{STRUCTURE}|{COMBINED}|\bTotals?(?!\s+(?:Penetrations|Are
 # tables, footnotes, and segment counts must not become new measurements.
 LABEL = re.compile("|".join(f"(?P<{key}>{pattern})(?=[\\s†‡�*]*[:=])" for key, (_, pattern) in FIELDS.items()), re.I)
 SUMMARY = re.compile(r"^[ \t]*Report[ \t]+Summary[ \t]*$", re.I | re.M)
+EXTENDED = re.compile(r"Extended\s+Coverage\s+2D\s+Report", re.I)
+
+
+def extended_summary(text):
+    """EC2D puts property Notes before its measurement panel, unlike Premium.
+
+    Only exempt Notes followed by the explicit panel heading with no intervening
+    measurements or structure headers. Preserve all other summary boundaries.
+    """
+    pattern = re.compile(r'\n[ \t]*Notes[ \t]*\n(.*?)\n[ \t]*Lengths,?\s+Areas\s+and\s+Pitches\b', re.I | re.S)
+    def replace(match):
+        if LABEL.search(match.group(1)) or HEADER.search(match.group(1)):
+            return match.group(0)
+        return re.sub(r'\bnotes\b', 'Property notes', match.group(0), count=1, flags=re.I)
+    return pattern.sub(replace, text)
 
 
 def empty_measurements():
@@ -68,11 +83,15 @@ def read_block(text):
 
 
 def parse_eagleview(text):
+    extended = bool(EXTENDED.search(text))
     address = re.search(r"Premium Report\s+\d{1,2}/\d{1,2}/\d{4}\s+(.+?)\s+Report:", text, re.I | re.S)
+    if extended:
+        address = re.search(r'Extended\s+Coverage\s+2D\s+Report\s+[A-Za-z]+\s+\d{1,2},\s+\d{4}\s+(.+?)\s+Report\s+Details\s+Report:', text, re.I | re.S)
     report_id = re.search(r"Report:\s*([A-Za-z0-9-]+)", text, re.I)
     report = {
         "address": ' '.join(address.group(1).split()) if address else '',
         "report": report_id.group(1) if report_id else '',
+        "format": 'Extended Coverage 2D' if extended else 'Premium' if re.search(r'Premium\s+Report', text, re.I) else 'Unknown',
         "structures": {}, "combined": empty_measurements(),
         "warnings": [], "rounding_notes": [],
     }
@@ -102,6 +121,8 @@ def parse_eagleview(text):
             target[key] = None
 
     for section in sections:
+        if extended:
+            section = extended_summary(section)
         # Known next-section headings terminate a summary in flattened text.
         section = re.split(r'\n\s*(?:Length Diagram|Area Diagram|Pitch Diagram|Notes|Disclaimer)\b', section, maxsplit=1, flags=re.I)[0]
         headers = list(HEADER.finditer(section))
